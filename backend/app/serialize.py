@@ -3,8 +3,40 @@ from sqlalchemy.orm import Session
 
 from .models import (
     Batch, BatchItem, Event, GARMENT_LOCATION, GARMENT_RESPONSIBILITY,
-    Garment, MachineRun, Order, PickupItem, Program, QCRecord,
+    Garment, GarmentPart, MachineRun, Order, PART_LOCATION, PickupItem, Program, QCRecord,
+    part_next_responsible,
 )
+from .parts_service import RESOLVED_PART_STATES, next_responsible, parts_of
+
+
+def part_dict(p: GarmentPart) -> dict:
+    return {
+        "id": p.id,
+        "tag": p.tag,
+        "parent_garment_id": p.parent_garment_id,
+        "kind": p.kind,
+        "position": p.position,
+        "model_code": p.model_code,
+        "status": p.status,
+        "status_label": PART_LOCATION.get(p.status, p.status),
+        "next_responsible": part_next_responsible(p.status),
+        "station": p.station,
+        "bag_id": p.bag_id,
+        "handoff_mode": p.handoff_mode,
+        "replaced": p.replaced,
+        "authorized_by": p.authorized_by,
+        "authorized_sim": p.authorized_sim,
+        "original_disposition": p.original_disposition,
+        "confirmed_by": p.confirmed_by,
+        "confirmed_sim": p.confirmed_sim,
+        "detached_sim": p.detached_sim,
+        "out_sim": p.out_sim,
+        "processed_sim": p.processed_sim,
+        "returned_sim": p.returned_sim,
+        "assembled_sim": p.assembled_sim,
+        "notes": p.notes,
+        "resolved": p.status in RESOLVED_PART_STATES,
+    }
 
 
 def garment_dict(db: Session, g: Garment) -> dict:
@@ -22,6 +54,8 @@ def garment_dict(db: Session, g: Garment) -> dict:
     )
     program = db.get(Program, g.approved_program_id) if g.approved_program_id else None
     proposed = db.get(Program, g.proposed_program_id) if g.proposed_program_id else None
+    parts = parts_of(db, g.id)
+    open_parts = [p for p in parts if p.status not in RESOLVED_PART_STATES]
     return {
         "id": g.id,
         "tag": g.tag,
@@ -46,12 +80,19 @@ def garment_dict(db: Session, g: Garment) -> dict:
             "inspector": latest_qc.inspector, "created_sim": latest_qc.created_sim,
         },
         "delivered_pickup_id": g.delivered_pickup_id,
+        # ---------- 可拆部件 / 齐套 ----------
+        "parts": [part_dict(p) for p in parts],
+        "part_count": len(parts),
+        "open_part_count": len(open_parts),
+        "has_open_parts": bool(open_parts),
+        "complete_set": bool(parts) and not open_parts,
     }
 
 
 def order_summary(db: Session, o: Order) -> dict:
     garments = db.query(Garment).filter_by(order_id=o.id).all()
     outstanding = [g for g in garments if g.status not in ("DELIVERED", "WITHDRAWN")]
+    awaiting_set = [g for g in garments if g.status == "AWAITING_SET"]
     return {
         "id": o.id,
         "code": o.code,
@@ -63,6 +104,7 @@ def order_summary(db: Session, o: Order) -> dict:
         "garment_count": len([g for g in garments if g.status != "WITHDRAWN"]),
         "delivered_count": len([g for g in garments if g.status == "DELIVERED"]),
         "outstanding_count": len(outstanding),
+        "awaiting_set_count": len(awaiting_set),
         "created_sim": o.created_sim,
     }
 
@@ -83,6 +125,23 @@ def order_detail(db: Session, o: Order) -> dict:
         }
         for g in garments
         if g.status not in ("DELIVERED", "WITHDRAWN")
+    ]
+    # 缺件父衣：待齐套的衣物 + 下一位责任人，取衣/追踪页直接展示
+    data["awaiting_set"] = [
+        {
+            "garment_id": gc["id"], "tag": gc["tag"], "status": gc["status"],
+            "open_parts": [
+                {
+                    "tag": p["tag"], "kind": p["kind"], "position": p["position"],
+                    "status": p["status"], "status_label": p["status_label"],
+                    "next_responsible": p["next_responsible"],
+                }
+                for p in gc["parts"] if not p["resolved"]
+            ],
+            "next_responsible": next_responsible(db, db.get(Garment, gc["id"])),
+        }
+        for gc in data["garments"]
+        if gc["status"] == "AWAITING_SET"
     ]
     events = (
         db.query(Event)

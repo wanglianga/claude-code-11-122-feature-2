@@ -7,6 +7,7 @@
                text-color="#cfd8e3" active-text-color="#ffd04b">
         <el-menu-item index="/intake">收衣</el-menu-item>
         <el-menu-item index="/confirm">顾客确认</el-menu-item>
+        <el-menu-item index="/parts">可拆部件 · 齐套</el-menu-item>
         <el-menu-item index="/machine">机台与排程</el-menu-item>
         <el-menu-item index="/qc">质检</el-menu-item>
         <el-menu-item index="/pickup">取衣</el-menu-item>

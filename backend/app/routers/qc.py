@@ -7,13 +7,29 @@ from ..db import get_db
 from ..deps import current_user, require_roles
 from ..events import log_event
 from ..models import (
-    BatchItem, G_APPROVED, G_PENDING_CUSTOMER, G_READY_PICKUP, G_WASHED,
-    Garment, MachineRun, QCRecord,
-    QC_DELIVERABLE, QC_PENDING, QC_REWORK, User,
+    BatchItem, G_APPROVED, G_AWAITING_SET, G_PENDING_CUSTOMER, G_READY_PICKUP, G_WASHED,
+    Garment, GarmentPart, MachineRun, QCRecord,
+    QC_DELIVERABLE, QC_PENDING, QC_REWORK, User, P_ASSEMBLED, P_DETACHED,
 )
+from ..parts_service import has_open_parts
 from ..serialize import garment_dict
 
 router = APIRouter(prefix="/api", tags=["qc"])
+
+
+def _reopen_assembled_parts(db: Session, g: Garment, actor: str) -> None:
+    """父衣返工：已装回的部件须随父衣重新分离处理，否则齐套会掩盖返工。"""
+    assembled = (
+        db.query(GarmentPart)
+        .filter_by(parent_garment_id=g.id, status=P_ASSEMBLED)
+        .all()
+    )
+    for p in assembled:
+        p.status = P_DETACHED
+        p.assembled_sim = None
+        log_event(db, actor, "PART_REOPEN_ON_REWORK",
+                  f"父衣 {g.tag} 返工，已装回的部件 {p.tag} 重新分离为待分派",
+                  order_id=g.order_id, garment_id=g.id)
 
 
 @router.get("/qc/pending")
@@ -62,10 +78,18 @@ def record_qc(
     )
     db.add(rec)
     if body.result == QC_DELIVERABLE:
-        g.status = G_READY_PICKUP
+        # 附件处理完成不直接让整衣可交：仍有未装回的可拆部件 → 待齐套，不可交付
+        if has_open_parts(db, g.id):
+            g.status = G_AWAITING_SET
+            log_event(db, user.name, "QC_AWAITING_SET",
+                      f"衣物 {g.tag} 质检可交付，但可拆部件未齐套，置为待齐套（不得交付）",
+                      order_id=g.order_id, garment_id=g.id)
+        else:
+            g.status = G_READY_PICKUP
     elif body.result == QC_REWORK:
         g.status = G_APPROVED  # 返工：回到待入批，重新洗护
         g.rework_count += 1
+        _reopen_assembled_parts(db, g, user.name)  # 父衣返工，附件重新分离
     else:
         g.status = G_PENDING_CUSTOMER
     log_event(db, user.name, "QC_RECORD",
@@ -93,10 +117,11 @@ def customer_decision(
     if g.status != G_PENDING_CUSTOMER:
         raise HTTPException(409, "该衣物不在待顾客决定状态")
     if body.decision == "ACCEPT":
-        g.status = G_READY_PICKUP
+        g.status = G_AWAITING_SET if has_open_parts(db, g.id) else G_READY_PICKUP
     elif body.decision == "REWORK":
         g.status = G_APPROVED
         g.rework_count += 1
+        _reopen_assembled_parts(db, g, user.name)
     else:
         raise HTTPException(400, "决定须为 ACCEPT 或 REWORK")
     log_event(db, user.name, "CUSTOMER_DECISION",

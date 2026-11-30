@@ -38,6 +38,18 @@
                   </template>
                 </el-table-column>
                 <el-table-column prop="responsibility" label="责任" min-width="170" />
+                <el-table-column label="可拆部件" width="200">
+                  <template #default="{ row: g }">
+                    <template v-if="g.parts && g.parts.length">
+                      <el-tag v-for="p in g.parts" :key="p.id" size="small"
+                              :type="p.resolved ? 'success' : (p.status === 'MISSING' ? 'danger' : 'warning')"
+                              effect="plain" style="margin: 1px">
+                        {{ p.tag }}·{{ p.position }}
+                      </el-tag>
+                    </template>
+                    <span v-else class="muted">无</span>
+                  </template>
+                </el-table-column>
                 <el-table-column prop="status" label="状态码" width="140" />
               </el-table>
               <h4 style="margin-top: 16px">事件流水</h4>

@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 
 from sqlalchemy import (
-    Column, Integer, String, Text, Float, ForeignKey, DateTime, UniqueConstraint
+    Boolean, Column, Integer, String, Text, Float, ForeignKey, DateTime, UniqueConstraint
 )
 from sqlalchemy.orm import relationship
 
@@ -30,6 +30,7 @@ G_IN_MACHINE = "IN_MACHINE"            # 设备已实际接收，机内
 G_WASHED = "WASHED"                    # 结束回执已登记，待质检（回执≠已质检）
 G_READY_PICKUP = "READY_PICKUP"        # 质检可交付，待领取
 G_PENDING_CUSTOMER = "PENDING_CUSTOMER"  # 质检存疑，待顾客决定
+G_AWAITING_SET = "AWAITING_SET"        # 父衣已达标但可拆部件未齐套，不得交付
 G_DELIVERED = "DELIVERED"              # 已交付
 G_WITHDRAWN = "WITHDRAWN"              # 已撤件（双方确认）
 
@@ -41,6 +42,7 @@ GARMENT_LOCATION = {
     G_WASHED: "待检区",
     G_READY_PICKUP: "可取区",
     G_PENDING_CUSTOMER: "待检区（待顾客决定）",
+    G_AWAITING_SET: "可取区 · 待齐套（缺可拆部件，不得交付）",
     G_DELIVERED: "已交顾客",
     G_WITHDRAWN: "已撤件交还",
 }
@@ -54,9 +56,57 @@ GARMENT_RESPONSIBILITY = {
     G_WASHED: "待质检（结束回执不等于已质检）",
     G_READY_PICKUP: "待顾客领取，门店保管责任",
     G_PENDING_CUSTOMER: "质检存疑，待顾客决定",
+    G_AWAITING_SET: "父衣已洗护达标，可拆部件未齐套/未装回，不得交付",
     G_DELIVERED: "已完成交付",
     G_WITHDRAWN: "已撤件（双方确认）",
 }
+
+# ---------- 可拆部件（附件）状态 ----------
+P_DECLARED = "DECLARED"     # 收衣时与顾客确认，仍在父衣上
+P_DETACHED = "DETACHED"     # 已从父衣拆下，在店内待分配工位
+P_OUT = "OUT"               # 已出店转运至外工位/在封签袋中在外
+P_PROCESSED = "PROCESSED"   # 外工位工艺已完成（袋内，未返店）
+P_RETURNED = "RETURNED"     # 已返店、确实处理完毕，待装回父衣
+P_ASSEMBLED = "ASSEMBLED"   # 已装回父衣（须核父衣/位置/实际处理状态）
+P_MISSING = "MISSING"       # 遗失（父衣不得齐套，除非顾客授权替换）
+P_REPLACED = "REPLACED"     # 经顾客明确授权以同型号替代，记录原件处置
+
+PART_LOCATION = {
+    P_DECLARED: "父衣上（已与顾客确认，待拆卸）",
+    P_DETACHED: "店内 · 可拆部件待分配工位",
+    P_OUT: "外工位 / 周转袋（在外）",
+    P_PROCESSED: "外工位已完成 · 封签袋内待返店",
+    P_RETURNED: "店内 · 已返店待装回父衣",
+    P_ASSEMBLED: "已装回父衣",
+    P_MISSING: "遗失 · 待顾客决定（补配/授权替换）",
+    P_REPLACED: "已授权替换（同型号），原件已按处置记录保留",
+}
+
+# 逐部件的下一责任方（恢复应用后仍可从持久状态推导）
+def part_next_responsible(status: str) -> str:
+    return {
+        P_DECLARED: "收衣员：与顾客当面确认后拆卸",
+        P_DETACHED: "收衣员/机台员：分配到工位（逐件或封签袋）",
+        P_OUT: "外工位：按该附件工艺处理",
+        P_PROCESSED: "周转袋押运/收衣员：整袋返店并清点",
+        P_RETURNED: "机台员/收衣员：核对父衣、连接位置、实际处理状态后装回",
+        P_ASSEMBLED: "无：已装回，等待齐套复验与父衣达标",
+        P_MISSING: "店长+顾客：决定补配/授权同型号替换（保留原件处置）",
+        P_REPLACED: "无：已授权替换，留档原件处置",
+    }.get(status, "未知")
+
+# ---------- 封签周转袋状态 ----------
+BAG_OPEN = "OPEN"             # 收集中（未封签）
+BAG_SEALED = "SEALED"         # 已封签，待转运
+BAG_AT_STATION = "AT_STATION" # 已在外工位（整袋在外，少扫码）
+BAG_RETURNED = "RETURNED"     # 已整袋返店
+BAG_OPENED = "OPENED"         # 临时开袋：原封签作废，袋内不再视为封签保护
+BAG_CLOSED = "CLOSED"         # 已结束
+
+# ---------- 交接方式 ----------
+HANDOFF_PER_PART = "PER_PART"  # 逐部件扫码移交（各件一好就走，交接次数多）
+HANDOFF_BAG = "BAG"            # 同目的附件封袋一次交接（少扫码，须等袋内齐备）
+# ---------- 已关闭 ----------
 
 # ---------- 批次状态 ----------
 B_DRAFT = "DRAFT"
@@ -273,6 +323,88 @@ class SimClock(Base):
     __tablename__ = "sim_clock"
     id = Column(Integer, primary_key=True)
     now = Column(Float, nullable=False, default=0.0)
+
+
+# ===================== 可拆部件 / 整衣齐套 =====================
+
+class GarmentPart(Base):
+    """可拆部件（腰带、领饰等）。每次拆卸赋予独立身份与父衣引用。
+    父衣上的空缺成为“待装配项”。部件可单独走另一条工艺。"""
+    __tablename__ = "garment_parts"
+    id = Column(Integer, primary_key=True)
+    parent_garment_id = Column(Integer, ForeignKey("garments.id"), nullable=False)
+    tag = Column(String(64), unique=True, nullable=False)  # 部件独立身份（全店唯一）
+    kind = Column(String(32), nullable=False, default="")   # 类别：腰带/领饰/袖扣…
+    position = Column(String(64), nullable=False, default="")  # 连接位置：左腰/右腰/领口…
+    model_code = Column(String(64), default="")             # 型号（同型号也不得默认互换）
+    confirmed_by = Column(String(64), nullable=True)        # 收衣时与顾客当面确认该可拆部件
+    confirmed_sim = Column(Float, nullable=True)
+    status = Column(String(16), nullable=False, default=P_DECLARED)
+    station = Column(String(64), nullable=True)             # 当前/目标工位
+    bag_id = Column(Integer, ForeignKey("transfer_bags.id"), nullable=True)
+    handoff_mode = Column(String(16), nullable=True)        # 最近一次交接方式
+    # 时间戳（虚拟分钟）
+    detached_sim = Column(Float, nullable=True)
+    out_sim = Column(Float, nullable=True)
+    processed_sim = Column(Float, nullable=True)
+    returned_sim = Column(Float, nullable=True)
+    assembled_sim = Column(Float, nullable=True)
+    # 授权替换：顾客明确接受 + 保留原件处置
+    replaced = Column(Boolean, nullable=False, default=False)
+    authorized_by = Column(String(64), nullable=True)
+    authorized_sim = Column(Float, nullable=True)
+    original_disposition = Column(Text, default="")
+    notes = Column(Text, default="")
+    created_sim = Column(Float, nullable=False, default=0.0)
+    # 同父衣下部件独立身份唯一（标签已全局唯一，这里再加位置不强制，允许同位置多件）
+    __table_args__ = (UniqueConstraint("tag", name="uq_garment_parts_tag"),)
+
+
+class TransferBag(Base):
+    """封签周转袋：同目的附件装入并有逐件明细，外部一次交袋。
+    临时取件须登记开袋并作废封签；旧封签扫码必须被拒绝。袋号不是父衣号。"""
+    __tablename__ = "transfer_bags"
+    id = Column(Integer, primary_key=True)
+    code = Column(String(64), unique=True, nullable=False)   # 袋号（与父衣号不同体系）
+    station = Column(String(64), nullable=False)             # 目的工位
+    status = Column(String(16), nullable=False, default=BAG_OPEN)
+    seal_serial = Column(String(80), nullable=True)          # 当前有效封签；开袋后置空作废
+    seal_generation = Column(Integer, nullable=False, default=0)
+    sealed_by = Column(String(64), nullable=True)
+    sealed_sim = Column(Float, nullable=True)
+    reopen_count = Column(Integer, nullable=False, default=0)
+    last_opened_by = Column(String(64), nullable=True)
+    last_opened_sim = Column(Float, nullable=True)
+    created_by = Column(String(64), nullable=False)
+    created_sim = Column(Float, nullable=False, default=0.0)
+    note = Column(String(256), default="")
+
+
+class BagItem(Base):
+    """封签袋逐件明细（清单）。保留历史，即使部件已返店/装回。"""
+    __tablename__ = "bag_items"
+    id = Column(Integer, primary_key=True)
+    bag_id = Column(Integer, ForeignKey("transfer_bags.id"), nullable=False)
+    part_id = Column(Integer, ForeignKey("garment_parts.id"), nullable=False)
+    added_sim = Column(Float, nullable=False, default=0.0)
+    removed_sim = Column(Float, nullable=True)
+    note = Column(String(256), default="")
+    __table_args__ = (UniqueConstraint("bag_id", "part_id", name="uq_bag_item"),)
+
+
+class PartHandoff(Base):
+    """部件/整袋工位交接记录。逐部件：多次扫码；封袋：一次交袋。"""
+    __tablename__ = "part_handoffs"
+    id = Column(Integer, primary_key=True)
+    part_id = Column(Integer, ForeignKey("garment_parts.id"), nullable=True)
+    bag_id = Column(Integer, ForeignKey("transfer_bags.id"), nullable=True)
+    mode = Column(String(16), nullable=False)   # PER_PART / BAG
+    from_station = Column(String(64), default="")
+    to_station = Column(String(64), default="")
+    scan_count = Column(Integer, nullable=False, default=1)  # 本次交接扫码次数
+    sim = Column(Float, nullable=False, default=0.0)
+    actor = Column(String(64), nullable=False)
+    note = Column(String(256), default="")
 
 
 class Event(Base):

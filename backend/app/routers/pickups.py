@@ -9,8 +9,10 @@ from ..db import get_db
 from ..deps import current_user, require_roles
 from ..events import log_event
 from ..models import (
-    G_DELIVERED, G_READY_PICKUP, Garment, Order, Pickup, PickupItem, User,
+    G_AWAITING_SET, G_DELIVERED, G_READY_PICKUP, Garment, Order, Pickup, PickupItem,
+    TransferBag, User,
 )
+from ..parts_service import missing_or_unresolved
 from ..serialize import garment_dict, order_summary
 
 router = APIRouter(prefix="/api/pickups", tags=["pickups"])
@@ -22,6 +24,13 @@ def pickup_dict(db: Session, p: Pickup) -> dict:
     remaining = (
         db.query(Garment)
         .filter_by(order_id=p.order_id, status=G_READY_PICKUP)
+        .order_by(Garment.id)
+        .all()
+    )
+    # 缺件父衣：待齐套、不可交付，取衣页须显式提示而非静默不可扫
+    awaiting = (
+        db.query(Garment)
+        .filter_by(order_id=p.order_id, status=G_AWAITING_SET)
         .order_by(Garment.id)
         .all()
     )
@@ -39,6 +48,16 @@ def pickup_dict(db: Session, p: Pickup) -> dict:
         "remaining_ready": [
             {"id": g.id, "tag": g.tag, "description": g.description}
             for g in remaining
+        ],
+        "awaiting_set": [
+            {
+                "id": g.id, "tag": g.tag, "description": g.description,
+                "open_parts": [
+                    {"tag": x.tag, "kind": x.kind, "position": x.position, "status": x.status}
+                    for x in missing_or_unresolved(db, g.id)
+                ],
+            }
+            for g in awaiting
         ],
     }
 
@@ -76,6 +95,14 @@ def _deliver_one(db: Session, p: Pickup, g: Garment, actor: str) -> None:
     """扫描交付一件。并发安全：条件更新 + pickup_items.garment_id 唯一约束。"""
     if g.order_id != p.order_id:
         raise HTTPException(400, f"衣物 {g.tag} 不属于本订单")
+    # 缺件父衣不得无提示拿走：状态为待齐套时给出明确原因，绝不静默交付
+    if g.status == G_AWAITING_SET:
+        open_parts = missing_or_unresolved(db, g.id)
+        detail = "、".join(f"{x.tag}({x.kind}·{x.position})" for x in open_parts) or "部件未齐套"
+        raise HTTPException(
+            409,
+            f"衣物 {g.tag} 为待齐套，缺可拆部件：{detail}。须全部装回或经顾客授权替换后才能交付",
+        )
     now = sim_now(db)
     result = db.execute(
         update(Garment)
@@ -120,9 +147,13 @@ def scan(
     p = db.get(Pickup, pickup_id)
     if not p or p.status != "OPEN":
         raise HTTPException(404, "取衣单不存在或已关闭")
-    g = db.query(Garment).filter_by(tag=body.tag.strip()).first()
+    scanned = body.tag.strip()
+    # 袋号不是父衣号：误把周转袋号当父衣号扫描必须拒绝并提示按父衣标签核对
+    if scanned.upper().startswith("BAG-") or db.query(TransferBag).filter_by(code=scanned).count():
+        raise HTTPException(409, f"{scanned} 是周转袋号，不是父衣号；请按父衣标签核对后扫码交付")
+    g = db.query(Garment).filter_by(tag=scanned).first()
     if not g:
-        raise HTTPException(404, f"标签 {body.tag} 不存在")
+        raise HTTPException(404, f"标签 {scanned} 不存在")
     _deliver_one(db, p, g, user.name)
     db.commit()
     return pickup_dict(db, p)

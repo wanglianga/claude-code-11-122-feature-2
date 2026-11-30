@@ -5,6 +5,7 @@ const routes = [
   { path: '/', redirect: '/intake' },
   { path: '/intake', component: () => import('./views/Intake.vue'), meta: { title: '收衣' } },
   { path: '/confirm', component: () => import('./views/Confirm.vue'), meta: { title: '顾客确认' } },
+  { path: '/parts', component: () => import('./views/Parts.vue'), meta: { title: '可拆部件 · 齐套' } },
   { path: '/machine', component: () => import('./views/Machine.vue'), meta: { title: '机台与排程' } },
   { path: '/qc', component: () => import('./views/QC.vue'), meta: { title: '质检' } },
   { path: '/pickup', component: () => import('./views/Pickup.vue'), meta: { title: '取衣' } },

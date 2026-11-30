@@ -9,7 +9,7 @@ from ..events import log_event
 from ..models import (
     B_CANCELLED, B_DRAFT, B_READY,
     Batch, BatchItem,
-    G_APPROVED, G_BATCHED, Garment, Program, User,
+    G_APPROVED, G_BATCHED, Garment, GarmentPart, P_DECLARED, Program, User,
 )
 
 router = APIRouter(prefix="/api/batches", tags=["batches"])
@@ -96,6 +96,16 @@ def add_items(
             raise HTTPException(409, f"衣物 {g.tag} 状态为 {g.status}，须先经顾客批准程序")
         if g.approved_program_id != b.program_id:
             raise HTTPException(409, f"衣物 {g.tag} 批准程序与批次程序不一致")
+        # 可拆部件须先与顾客确认并拆下（附件与父衣分开处理）
+        pending_detach = (
+            db.query(GarmentPart)
+            .filter_by(parent_garment_id=g.id, status=P_DECLARED)
+            .count()
+        )
+        if pending_detach:
+            raise HTTPException(
+                409, f"衣物 {g.tag} 有 {pending_detach} 件可拆部件尚未拆下，"
+                     f"须先与顾客确认并拆卸后父衣才能上机")
         db.add(BatchItem(batch_id=b.id, garment_id=g.id))
         g.status = G_BATCHED
         log_event(db, user.name, "BATCH_ADD", f"衣物 {g.tag} 编入批次 {b.code}",

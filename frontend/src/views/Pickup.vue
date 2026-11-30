@@ -46,6 +46,22 @@
               </el-table>
             </el-col>
           </el-row>
+          <el-alert v-if="pickup.awaiting_set && pickup.awaiting_set.length" type="warning"
+                    :closable="false" style="margin-top: 12px"
+                    title="以下父衣待齐套：可拆部件未装回，不得交付（请勿以袋号或外观相近件替代）" />
+          <el-table v-if="pickup.awaiting_set && pickup.awaiting_set.length" :data="pickup.awaiting_set"
+                    size="small" style="margin-top: 6px">
+            <el-table-column prop="tag" label="缺件父衣" width="130" />
+            <el-table-column prop="description" label="描述" width="150" />
+            <el-table-column label="缺失可拆部件">
+              <template #default="{ row }">
+                <el-tag v-for="p in row.open_parts" :key="p.tag" size="small" type="danger"
+                        effect="plain" style="margin-right: 6px">
+                  {{ p.tag }}（{{ p.kind }}·{{ p.position }}·{{ p.status }}）
+                </el-tag>
+              </template>
+            </el-table-column>
+          </el-table>
         </el-card>
 
         <el-card v-if="orderDetail" class="page-card">

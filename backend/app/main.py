@@ -7,7 +7,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import UPLOAD_DIR
 from .db import Base, SessionLocal, engine
-from .routers import auth, batches, catalog, demo, garments, machine, orders, pickups, qc
+from .routers import auth, batches, catalog, demo, garments, machine, orders, parts, pickups, qc
 from .seed import seed
 
 
@@ -37,7 +37,8 @@ app.add_middleware(
 )
 
 for r in (auth.router, catalog.router, orders.router, garments.router,
-          batches.router, machine.router, qc.router, pickups.router, demo.router):
+          batches.router, machine.router, qc.router, pickups.router, parts.router,
+          demo.router):
     app.include_router(r)
 
 os.makedirs(UPLOAD_DIR, exist_ok=True)
